@@ -216,9 +216,8 @@ with st.sidebar:
 
     st.markdown("---")
     st.markdown("💡 **Quick picks**")
-    columns = st.columns(2)
-    for n, title in enumerate(QUICK_PICKS):
-        columns[n % 2].button(title, on_click=pick, args=(title,), width="stretch")
+    for title in QUICK_PICKS:
+        st.button(title, on_click=pick, args=(title,), width="stretch")
 
     st.markdown("---")
     st.subheader("📊 How it works")
@@ -270,7 +269,7 @@ else:
             with column:
                 show_poster(match, api_key)
                 title = html.escape(label(match), quote=True)
-                st.markdown(f"<div class='movie-title' title='{title}'>{title}</div>", unsafe_allow_html=True)
+                st.markdown(f"<div class='movie-title' title='{title}'>{html.escape(match['title'])}</div>", unsafe_allow_html=True)
                 show_badges(match)
                 st.caption(f"Match: **{score}%**")
                 with st.expander("Synopsis"):
