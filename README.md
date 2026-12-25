@@ -1,5 +1,9 @@
 # 🎬 CineMatch — Content-Based Movie Recommendation System
 
+**Live demo:** https://himel7009.github.io/demos/cinematch/
+
+The same recommendations in your browser, nothing to install.
+
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg?logo=python&logoColor=white)](https://www.python.org/)
 [![Streamlit](https://img.shields.io/badge/Streamlit-1.50%2B-FF4B4B.svg?logo=streamlit&logoColor=white)](https://streamlit.io/)
 [![Scikit-Learn](https://img.shields.io/badge/Scikit--Learn-1.2%2B-F7931E.svg?logo=scikit-learn&logoColor=white)](https://scikit-learn.org/)
@@ -8,8 +12,6 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 An end-to-end Machine Learning web application that recommends movies based on plot synopsis, genres, keywords, lead cast, and director. Built using **Natural Language Processing (NLP)**, **Bag-of-Words Vectorization**, and **Cosine Similarity** on the **TMDB 5,000 Movies Dataset**, with interactive poster and metadata fetching via **The Movie Database (TMDB) API** and a modern **Streamlit** user interface.
-
-**[Try the live demo](https://himel7009.github.io/demos/cinematch/)**: the same recommendations in your browser, nothing to install.
 
 ---
 
