@@ -1,18 +1,17 @@
-import os
+"""CineMatch: pick a film, get the films most like it."""
 import gzip
-import pickle
+import html
+import json
+import os
+
 import requests
-import pandas as pd
 import streamlit as st
 
-# ==============================================================================
-# Page Configuration & Styling
-# ==============================================================================
 st.set_page_config(
     page_title="CineMatch | Movie Recommendation System",
     page_icon="🎬",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
 # Custom CSS for Netflix/Cinematic Theme
@@ -42,24 +41,6 @@ st.markdown("""
         margin-bottom: 2rem;
     }
     
-    /* Movie Card Styling */
-    .movie-card {
-        background: #1a1f2c;
-        border-radius: 12px;
-        padding: 10px;
-        box-shadow: 0 4px 15px rgba(0, 0, 0, 0.4);
-        transition: transform 0.25s ease, box-shadow 0.25s ease;
-        height: 100%;
-        display: flex;
-        flex-direction: column;
-        justify-content: space-between;
-        border: 1px solid #2d3748;
-    }
-    .movie-card:hover {
-        transform: translateY(-5px);
-        box-shadow: 0 8px 25px rgba(229, 9, 20, 0.4);
-        border-color: #e50914;
-    }
     .movie-title {
         font-size: 1.05rem;
         font-weight: 700;
@@ -90,6 +71,24 @@ st.markdown("""
         display: inline-block;
         margin-left: 5px;
     }
+    .no-poster {
+        aspect-ratio: 2 / 3;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        gap: 0.6rem;
+        padding: 12px;
+        border-radius: 8px;
+        border: 1px solid #2d3748;
+        background: linear-gradient(160deg, #3a1016 0%, #1a1f2c 70%);
+        text-align: center;
+        color: #ffffff;
+        font-weight: 700;
+    }
+    .no-poster small {
+        color: #b3b3b3;
+        font-weight: 400;
+    }
     .meta-container {
         text-align: center;
         margin-top: 5px;
@@ -116,259 +115,172 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# Default TMDB API key fallback
-DEFAULT_API_KEY = "8265bd1679663a7ea12ac168da84d2e8"
-FALLBACK_POSTER_URL = "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?q=80&w=500&auto=format&fit=crop"
+CATALOGUE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "catalogue.json.gz")
+QUICK_PICKS = ["Avatar", "Interstellar", "The Avengers", "The Dark Knight"]
 
 
 # ==============================================================================
-# Helper Functions & Resource Loaders
+# Data
 # ==============================================================================
 @st.cache_resource(show_spinner=False)
-def load_data():
-    """Load movies metadata and cosine similarity matrix."""
-    movies = None
-    similarity = None
-
-    # Load Movies metadata
-    if os.path.exists("movies.pkl"):
-        with open("movies.pkl", "rb") as f:
-            movies = pickle.load(f)
-    elif os.path.exists("movie_dict.pkl"):
-        with open("movie_dict.pkl", "rb") as f:
-            movie_dict = pickle.load(f)
-            movies = pd.DataFrame(movie_dict)
-
-    # Load Similarity Matrix
-    if os.path.exists("similarity.pkl.gz"):
-        with gzip.open("similarity.pkl.gz", "rb") as f:
-            similarity = pickle.load(f)
-    elif os.path.exists("similarity.pkl"):
-        with open("similarity.pkl", "rb") as f:
-            similarity = pickle.load(f)
-
-    return movies, similarity
+def load_catalogue():
+    """Films with their details and closest matches, written by build_model.py."""
+    with gzip.open(CATALOGUE_PATH, "rt", encoding="utf-8") as f:
+        return json.load(f)
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
-def fetch_movie_details(movie_id, api_key):
-    """
-    Fetch poster path, rating, release year, and overview from TMDB API.
-    Gracefully handles API errors, network timeouts, and missing images.
-    """
-    default_info = {
-        "poster_url": FALLBACK_POSTER_URL,
-        "rating": "N/A",
-        "year": "N/A",
-        "overview": "No synopsis available."
-    }
-
-    if not api_key or not movie_id:
-        return default_info
-
-    url = f"https://api.themoviedb.org/3/movie/{movie_id}?api_key={api_key}&language=en-US"
+def owner_api_key():
+    """The TMDB key set by whoever runs the app. It must never be shown on the page."""
     try:
-        response = requests.get(url, timeout=4)
-        if response.status_code == 200:
-            data = response.json()
-            poster_path = data.get("poster_path")
-            poster_url = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else FALLBACK_POSTER_URL
-            
-            rating = round(data.get("vote_average", 0), 1) if data.get("vote_average") else "N/A"
-            release_date = data.get("release_date", "")
-            year = release_date.split("-")[0] if release_date else "N/A"
-            overview = data.get("overview", "No synopsis available.")
-
-            return {
-                "poster_url": poster_url,
-                "rating": rating,
-                "year": year,
-                "overview": overview
-            }
-    except Exception:
+        if "TMDB_API_KEY" in st.secrets:
+            return st.secrets["TMDB_API_KEY"]
+    except FileNotFoundError:
         pass
+    return os.getenv("TMDB_API_KEY", "")
 
-    return default_info
+
+@st.cache_data(ttl=86400, max_entries=5000, show_spinner=False)
+def fetch_poster_path(movie_id, _api_key):
+    """Poster path from TMDB. Raises on failure, so that a failure is not cached."""
+    response = requests.get(
+        f"https://api.themoviedb.org/3/movie/{movie_id}", params={"api_key": _api_key}, timeout=4
+    )
+    response.raise_for_status()
+    return response.json().get("poster_path")
 
 
-def get_recommendations(movie_title, movies_df, similarity_matrix, top_n=5):
-    """
-    Find top_n movies most similar to the selected movie using Cosine Similarity.
-    """
+def poster_url(movie_id, api_key):
+    if not api_key:
+        return None
     try:
-        movie_idx = movies_df[movies_df['title'] == movie_title].index[0]
-        distances = similarity_matrix[movie_idx]
-        # Sort descending by similarity score, excluding the movie itself (index 0)
-        movie_indices = sorted(list(enumerate(distances)), reverse=True, key=lambda x: x[1])[1:top_n + 1]
-
-        recommendations = []
-        for idx, score in movie_indices:
-            row = movies_df.iloc[idx]
-            movie_id = row.get('movie_id', row.get('id'))
-            recommendations.append({
-                "title": row['title'],
-                "movie_id": movie_id,
-                "similarity_score": round(float(score) * 100, 1)
-            })
-        return recommendations
-    except Exception as e:
-        st.error(f"Error generating recommendations: {e}")
-        return []
+        path = fetch_poster_path(movie_id, api_key)
+    except (requests.RequestException, ValueError):
+        return None
+    return f"https://image.tmdb.org/t/p/w500{path}" if path else None
 
 
-# ==============================================================================
-# Application Initialization & Data Verification
-# ==============================================================================
-movies_df, similarity_matrix = load_data()
+def label(movie):
+    """Title and year, because some titles name two different films."""
+    return f"{movie['title']} ({movie['year']})" if movie["year"] else movie["title"]
 
-# Check if model files need to be generated
-if movies_df is None or similarity_matrix is None:
-    st.error("⚠️ Model artifacts not found (`movies.pkl`/`similarity.pkl`).")
-    st.info("The application requires precomputed artifacts to recommend movies. You can generate them now.")
-    if st.button("🔨 Build Model Artifacts Now"):
-        with st.spinner("Generating recommendation model and similarity matrix... Please wait."):
-            from build_model import build_recommendation_model
-            build_recommendation_model()
-            st.success("Artifacts created! Reloading app...")
-            st.rerun()
+
+def show_poster(movie, api_key):
+    url = poster_url(movie["id"], api_key)
+    if url:
+        st.image(url, width="stretch")
+    else:
+        st.markdown(
+            f"<div class='no-poster'>{html.escape(movie['title'])}"
+            f"<small>{html.escape(', '.join(movie['genres'][:2]))}</small></div>",
+            unsafe_allow_html=True,
+        )
+
+
+def show_badges(movie):
+    rating = movie["rating"] if movie["rating"] is not None else "N/A"
+    st.markdown(
+        f"<div class='meta-container'><span class='badge-rating'>⭐ {rating}</span>"
+        f"<span class='badge-year'>{movie['year'] or 'N/A'}</span></div>",
+        unsafe_allow_html=True,
+    )
+
+
+if not os.path.exists(CATALOGUE_PATH):
+    st.error("`catalogue.json.gz` is missing. Run `python build_model.py` to create it.")
     st.stop()
 
+catalogue = load_catalogue()
+by_title = sorted(range(len(catalogue)), key=lambda i: label(catalogue[i]).lower())
+
+
+def pick(title):
+    """Quick pick: choose the film in the main box."""
+    st.session_state["movie"] = next(i for i in by_title if catalogue[i]["title"] == title)
+
 
 # ==============================================================================
-# Sidebar Configuration
+# Sidebar
 # ==============================================================================
 with st.sidebar:
-    st.image("https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?q=80&w=400&auto=format&fit=crop", use_container_width=True)
     st.title("⚙️ Settings & Info")
-    
-    # TMDB API Key resolution
-    env_api_key = os.getenv("TMDB_API_KEY", "")
-    secret_api_key = ""
-    try:
-        if hasattr(st, "secrets") and "TMDB_API_KEY" in st.secrets:
-            secret_api_key = st.secrets["TMDB_API_KEY"]
-    except Exception:
-        secret_api_key = ""
-    default_key = secret_api_key or env_api_key or DEFAULT_API_KEY
-    
-    api_key = st.text_input(
-        "TMDB API Key",
-        value=default_key,
-        type="password",
-        help="Used to fetch official high-definition movie posters and ratings from The Movie Database API."
-    )
-    if api_key:
-        st.success("✓ API Key configured", icon="🔑")
-    else:
-        st.warning("No API Key. Fallback posters will be shown.", icon="⚠️")
 
-    num_recommendations = st.slider(
-        "Number of recommendations",
-        min_value=3,
-        max_value=10,
-        value=5,
-        step=1
-    )
+    api_key = owner_api_key()
+    if not api_key:
+        api_key = st.text_input(
+            "Your TMDB API key (optional)",
+            type="password",
+            help="Adds film posters. Everything else works without it. Get a free key at themoviedb.org.",
+        )
+
+    num_recommendations = st.slider("Number of recommendations", 3, 10, 5)
 
     st.markdown("---")
-    st.subheader("📊 Model Architecture")
-    st.markdown("""
-    - **Filtering Type:** Content-Based Filtering
-    - **Feature Space:** 5,000 top Bag-of-Words features
-    - **NLP Pipeline:** Porter Stemming + Stopword Removal
-    - **Distance Metric:** Cosine Similarity
-    - **Total Movies:** {:,}
-    """.format(len(movies_df)))
+    st.markdown("💡 **Quick picks**")
+    columns = st.columns(2)
+    for n, title in enumerate(QUICK_PICKS):
+        columns[n % 2].button(title, on_click=pick, args=(title,), width="stretch")
 
     st.markdown("---")
-    st.markdown("💡 **Quick Pick Suggestions:**")
-    col_q1, col_q2 = st.columns(2)
-    with col_q1:
-        if st.button("Avatar"):
-            st.session_state["selected_movie"] = "Avatar"
-        if st.button("The Avengers"):
-            st.session_state["selected_movie"] = "The Avengers"
-    with col_q2:
-        if st.button("Interstellar"):
-            st.session_state["selected_movie"] = "Interstellar"
-        if st.button("The Dark Knight"):
-            st.session_state["selected_movie"] = "The Dark Knight"
+    st.subheader("📊 How it works")
+    st.markdown(f"""
+    - **Filtering type:** Content-based
+    - **Features:** 5,000 most common words
+    - **Text processing:** Porter stemming, stopwords removed
+    - **Comparison:** Cosine similarity
+    - **Films:** {len(catalogue):,}
+    """)
 
 
 # ==============================================================================
-# Main User Interface
+# Main page
 # ==============================================================================
 st.markdown("<h1 class='main-title'>🎬 CINEMATCH</h1>", unsafe_allow_html=True)
-st.markdown("<p class='sub-title'>Discover your next favorite movie using Natural Language Processing & Cosine Similarity</p>", unsafe_allow_html=True)
-
-# Movie Selection
-movie_list = sorted(movies_df['title'].unique().tolist())
-default_selection_index = 0
-
-if "selected_movie" in st.session_state and st.session_state["selected_movie"] in movie_list:
-    default_selection_index = movie_list.index(st.session_state["selected_movie"])
-
-selected_movie = st.selectbox(
-    "🔍 **Select or search for a movie you love:**",
-    movie_list,
-    index=default_selection_index,
-    help="Type any movie title to filter the dataset"
+st.markdown(
+    "<p class='sub-title'>Discover your next favorite movie using Natural Language Processing & Cosine Similarity</p>",
+    unsafe_allow_html=True,
 )
 
-col_center = st.columns([1, 2, 1])[1]
-with col_center:
-    recommend_button = st.button("🍿 Recommend Similar Movies", use_container_width=True)
+selected = st.selectbox(
+    "🔍 **Select or search for a movie you love:**",
+    by_title,
+    index=None,
+    format_func=lambda i: label(catalogue[i]),
+    placeholder="Type a film title",
+    key="movie",
+)
 
-# ==============================================================================
-# Recommendations Rendering
-# ==============================================================================
-if recommend_button or ("selected_movie" in st.session_state and st.session_state.get("auto_run")):
-    with st.spinner(f"Finding movies similar to '{selected_movie}'..."):
-        # Fetch details for the selected reference movie
-        selected_row = movies_df[movies_df['title'] == selected_movie].iloc[0]
-        selected_id = selected_row.get('movie_id', selected_row.get('id'))
-        selected_info = fetch_movie_details(selected_id, api_key)
+if selected is None:
+    st.info("Choose a film, or use a quick pick from the sidebar.")
+else:
+    movie = catalogue[selected]
+    st.markdown("---")
+    st.markdown(f"### 🎯 Because you enjoyed **{label(movie)}**:")
+    with st.expander("ℹ️ About this film"):
+        rating = f"{movie['rating']}/10" if movie["rating"] is not None else "not rated"
+        st.markdown(f"**Genres:** {', '.join(movie['genres']) or 'N/A'} | **Rating:** ⭐ {rating}")
+        st.markdown(f"**Director:** {movie['director'] or 'N/A'} | **Cast:** {', '.join(movie['cast']) or 'N/A'}")
+        st.write(movie["overview"])
 
-        # Show selected movie summary
-        st.markdown("---")
-        st.markdown(f"### 🎯 Because you enjoyed **{selected_movie}**:")
-        with st.expander("ℹ️ View Selected Movie Details", expanded=False):
-            exp_col1, exp_col2 = st.columns([1, 4])
-            with exp_col1:
-                st.image(selected_info["poster_url"], width=130)
-            with exp_col2:
-                st.markdown(f"**Year:** {selected_info['year']} | **Rating:** ⭐ {selected_info['rating']}/10")
-                st.markdown(f"**Overview:** {selected_info['overview']}")
-
-        # Fetch recommendations
-        recs = get_recommendations(selected_movie, movies_df, similarity_matrix, top_n=num_recommendations)
-
-        if recs:
-            st.markdown(f"#### ✨ Top {len(recs)} Recommendations:")
-            cols = st.columns(len(recs))
-
-            for idx, item in enumerate(recs):
-                details = fetch_movie_details(item['movie_id'], api_key)
-                with cols[idx]:
-                    st.image(details["poster_url"], use_container_width=True)
-                    st.markdown(f"<div class='movie-title' title='{item['title']}'>{item['title']}</div>", unsafe_allow_html=True)
-                    st.markdown(
-                        f"<div class='meta-container'>"
-                        f"<span class='badge-rating'>⭐ {details['rating']}</span>"
-                        f"<span class='badge-year'>{details['year']}</span>"
-                        f"</div>",
-                        unsafe_allow_html=True
-                    )
-                    st.caption(f"Match: **{item['similarity_score']}%**")
-                    with st.expander("Synopsis"):
-                        st.write(details["overview"])
-        else:
-            st.warning("No recommendations could be generated for this title.")
+    # At most five films a row, so that ten stay readable
+    matches = movie["matches"][:num_recommendations]
+    for start in range(0, len(matches), 5):
+        columns = st.columns(5)
+        for column, (position, score) in zip(columns, matches[start:start + 5]):
+            match = catalogue[position]
+            with column:
+                show_poster(match, api_key)
+                title = html.escape(label(match), quote=True)
+                st.markdown(f"<div class='movie-title' title='{title}'>{title}</div>", unsafe_allow_html=True)
+                show_badges(match)
+                st.caption(f"Match: **{score}%**")
+                with st.expander("Synopsis"):
+                    st.write(match["overview"])
 
 st.markdown("---")
 st.markdown(
     "<div style='text-align: center; color: #718096; font-size: 0.9rem; padding: 1rem 0;'>"
-    "CineMatch • Powered by Scikit-Learn, Streamlit, and TMDB API"
+    "CineMatch • Film data and posters from TMDB. This product uses the TMDB API "
+    "but is not endorsed or certified by TMDB."
     "</div>",
-    unsafe_allow_html=True
+    unsafe_allow_html=True,
 )
