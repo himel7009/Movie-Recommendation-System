@@ -1,25 +1,28 @@
 """
 Movie Recommendation System - Model Artifact Builder
 ---------------------------------------------------
-This script preprocesses the TMDB 5,000 Movies and Credits datasets,
-extracts features, applies text stemming, vectorization, and computes
-the cosine similarity matrix.
+Reads the TMDB 5,000 Movies and Credits datasets, turns each film into a bag of
+stemmed words (overview, genres, keywords, top cast, director), and finds each
+film's closest matches by cosine similarity.
 
-The resulting artifacts are saved as pickle files:
-  - movie_dict.pkl / movies.pkl: Processed movie metadata (IDs, titles, tags)
-  - similarity.pkl / similarity.pkl.gz: Pairwise cosine similarity matrix
+The app only ever shows the closest few films, so only those are saved, in
+`catalogue.json.gz` (about 1 MB). The full matrix of every film against every
+other film would be 36 MB compressed.
 """
 
-import os
 import ast
 import gzip
-import pickle
+import json
+import os
+
 import numpy as np
 import pandas as pd
-import nltk
 from nltk.stem.porter import PorterStemmer
 from sklearn.feature_extraction.text import CountVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
+
+CATALOGUE_PATH = "catalogue.json.gz"
+MATCHES_PER_MOVIE = 20
 
 
 def parse_names(json_str):
@@ -61,97 +64,66 @@ def stem_text(text, stemmer):
     return " ".join([stemmer.stem(token) for token in text.split()])
 
 
+def build_tags(movies):
+    """Combine every descriptive field into one string of stemmed words."""
+    fields = {
+        "genres": movies["genres"].apply(parse_names),
+        "keywords": movies["keywords"].apply(parse_names),
+        "cast": movies["cast"].apply(parse_top_cast),
+        "crew": movies["crew"].apply(parse_director),
+    }
+    tags = movies["overview"].str.split()
+    for names in fields.values():
+        # "Sam Worthington" becomes one word, so it can't match "Sam Mendes"
+        tags = tags + names.apply(collapse_spaces)
+    stemmer = PorterStemmer()
+    return tags.apply(lambda words: stem_text(" ".join(words).lower(), stemmer))
+
+
 def build_recommendation_model(
     movies_path="tmdb_5000_movies.csv",
     credits_path="tmdb_5000_credits.csv",
-    output_dir="."
+    output_path=CATALOGUE_PATH,
 ):
-    print("=" * 60)
-    print("🎬 Building Movie Recommendation System Model")
-    print("=" * 60)
-
-    # 1. Load Datasets
-    print(f"[1/6] Loading data from '{movies_path}' and '{credits_path}'...")
+    print(f"[1/4] Loading '{movies_path}' and '{credits_path}'...")
     movies_df = pd.read_csv(movies_path)
-    credits_df = pd.read_csv(credits_path)
-    print(f"      - Movies raw shape: {movies_df.shape}")
-    print(f"      - Credits raw shape: {credits_df.shape}")
+    credits_df = pd.read_csv(credits_path).drop(columns="title")
 
-    # 2. Merge Datasets
-    print("[2/6] Merging datasets on 'title'...")
-    movies = movies_df.merge(credits_df, on="title")
-    print(f"      - Merged shape: {movies.shape}")
+    # Join on the TMDB id. Titles are not unique ("The Host", "Batman" and
+    # "Out of the Blue" each name two films), so joining on them mixes up casts.
+    print("[2/4] Joining films with their cast and crew...")
+    movies = movies_df.merge(credits_df, left_on="id", right_on="movie_id", validate="one_to_one")
+    movies = movies.dropna(subset=["title", "overview"]).reset_index(drop=True)
+    print(f"      - {len(movies)} films")
 
-    # Select relevant columns and drop rows with missing values
-    movies = movies[['movie_id', 'title', 'overview', 'genres', 'keywords', 'cast', 'crew']]
-    missing_count = movies.isnull().sum().sum()
-    if missing_count > 0:
-        print(f"      - Dropping {missing_count} missing records...")
-        movies.dropna(inplace=True)
-    movies.reset_index(drop=True, inplace=True)
-    print(f"      - Cleaned shape: {movies.shape}")
+    print("[3/4] Stemming, vectorizing and comparing films...")
+    vectors = CountVectorizer(max_features=5000, stop_words="english").fit_transform(build_tags(movies))
+    similarity = cosine_similarity(vectors).astype(np.float32)
+    np.fill_diagonal(similarity, -1)  # a film is not a recommendation for itself
+    closest = np.argsort(-similarity, axis=1, kind="stable")[:, :MATCHES_PER_MOVIE]
 
-    # 3. Extract & Clean Features
-    print("[3/6] Extracting genres, keywords, cast (top 3), and director...")
-    movies['genres'] = movies['genres'].apply(parse_names)
-    movies['keywords'] = movies['keywords'].apply(parse_names)
-    movies['cast'] = movies['cast'].apply(lambda x: parse_top_cast(x, top_n=3))
-    movies['crew'] = movies['crew'].apply(parse_director)
-    movies['overview'] = movies['overview'].apply(lambda x: x.split() if isinstance(x, str) else [])
-
-    # Remove spaces within entity names to avoid token overlap
-    for col in ['genres', 'keywords', 'cast', 'crew']:
-        movies[col] = movies[col].apply(collapse_spaces)
-
-    # Combine into unified 'tags'
-    movies['tags'] = movies['overview'] + movies['genres'] + movies['keywords'] + movies['cast'] + movies['crew']
-
-    # Final movie dataframe
-    processed_df = movies[['movie_id', 'title', 'tags']].copy()
-    processed_df['id'] = processed_df['movie_id']  # compatibility with both 'id' and 'movie_id'
-    processed_df['tags'] = processed_df['tags'].apply(lambda x: " ".join(x).lower())
-
-    # 4. Text Stemming & Vectorization
-    print("[4/6] Applying Porter Stemming and CountVectorizer...")
-    ps = PorterStemmer()
-    processed_df['tags'] = processed_df['tags'].apply(lambda text: stem_text(text, ps))
-
-    cv = CountVectorizer(max_features=5000, stop_words='english')
-    vectors = cv.fit_transform(processed_df['tags']).toarray()
-    print(f"      - Feature vector matrix shape: {vectors.shape}")
-
-    # 5. Cosine Similarity Matrix
-    print("[5/6] Computing Cosine Similarity matrix (float32)...")
-    similarity_matrix = cosine_similarity(vectors).astype(np.float32)
-    print(f"      - Similarity matrix shape: {similarity_matrix.shape}")
-
-    # 6. Save Artifacts
-    print(f"[6/6] Exporting serialized artifacts to '{output_dir}'...")
-    os.makedirs(output_dir, exist_ok=True)
-
-    movie_dict_path = os.path.join(output_dir, "movie_dict.pkl")
-    movies_pkl_path = os.path.join(output_dir, "movies.pkl")
-    sim_pkl_path = os.path.join(output_dir, "similarity.pkl")
-    sim_gz_path = os.path.join(output_dir, "similarity.pkl.gz")
-
-    with open(movie_dict_path, "wb") as f:
-        pickle.dump(processed_df.to_dict(), f, protocol=pickle.HIGHEST_PROTOCOL)
-    print(f"      ✓ Saved: {movie_dict_path} ({os.path.getsize(movie_dict_path) / (1024*1024):.2f} MB)")
-
-    with open(movies_pkl_path, "wb") as f:
-        pickle.dump(processed_df, f, protocol=pickle.HIGHEST_PROTOCOL)
-    print(f"      ✓ Saved: {movies_pkl_path} ({os.path.getsize(movies_pkl_path) / (1024*1024):.2f} MB)")
-
-    with gzip.open(sim_gz_path, "wb") as f:
-        pickle.dump(similarity_matrix, f, protocol=pickle.HIGHEST_PROTOCOL)
-    print(f"      ✓ Saved: {sim_gz_path} ({os.path.getsize(sim_gz_path) / (1024*1024):.2f} MB)")
-
-    with open(sim_pkl_path, "wb") as f:
-        pickle.dump(similarity_matrix, f, protocol=pickle.HIGHEST_PROTOCOL)
-    print(f"      ✓ Saved: {sim_pkl_path} ({os.path.getsize(sim_pkl_path) / (1024*1024):.2f} MB)")
-
-    print("\n✅ Model build completed successfully!")
-    return processed_df, similarity_matrix
+    print(f"[4/4] Writing '{output_path}'...")
+    catalogue = []
+    for i, row in enumerate(movies.itertuples()):
+        release = row.release_date if isinstance(row.release_date, str) else ""
+        catalogue.append({
+            "id": int(row.id),
+            "title": row.title,
+            "year": release[:4],
+            "rating": round(float(row.vote_average), 1) if row.vote_count else None,
+            "genres": parse_names(row.genres),
+            "director": ", ".join(parse_director(row.crew)),
+            "cast": parse_top_cast(row.cast),
+            "overview": row.overview,
+            # [position in this list, similarity in percent]
+            "matches": [[int(j), round(float(similarity[i, j]) * 100, 1)] for j in closest[i]],
+        })
+    # mtime=0 keeps the file identical when nothing changed
+    data = json.dumps(catalogue, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with open(output_path, "wb") as f:
+        f.write(gzip.compress(data, mtime=0))
+    print(f"      - {os.path.getsize(output_path) / (1024 * 1024):.2f} MB")
+    return catalogue
 
 
 if __name__ == "__main__":

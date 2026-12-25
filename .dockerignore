@@ -21,3 +21,7 @@ coverage.xml
 .pytest_cache/
 .ipynb_checkpoints
 *.md
+
+*.csv
+*.ipynb
+tests
