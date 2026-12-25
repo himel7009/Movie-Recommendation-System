@@ -42,8 +42,9 @@ venv.bak/
 # Streamlit secrets (keep private API keys secure)
 .streamlit/secrets.toml
 
-# Large uncompressed model artifacts (similarity.pkl.gz is tracked instead)
-similarity.pkl
+# Files the older notebook version wrote
+*.pkl
+*.pkl.gz
 
 # Logs and OS files
 *.log

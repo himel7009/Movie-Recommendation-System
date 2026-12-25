@@ -1,0 +1,8 @@
+# For build_model.py, the notebook and the tests
+-r requirements.txt
+pandas>=2.2
+numpy>=2.0
+scikit-learn>=1.5
+nltk>=3.9
+jupyter
+pytest>=8.0
